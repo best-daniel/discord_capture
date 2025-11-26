@@ -1,0 +1,31 @@
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+
+# Playwright / Browser Session
+discord_session/
+
+# Output Data (Screenshots, HTML, Markdown, MHTML)
+*.png
+*.html
+*.mhtml
+*.md
+!README.md
+
+# Logs
+errorlog/
+*.log
+
+# Local State
+capture_meta.json
+
+# Output Directories (Patterns observed)
+discord_*/
+chat_*/
+new_dmg/
+member/
+notice*/
+support/
+기술지원/
+$del/
