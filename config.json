@@ -1,0 +1,44 @@
+{
+    "browser": {
+        "viewport": {
+            "width": 1920,
+            "height": 5000
+        },
+        "headless": true,
+        "args": [
+            "--disable-blink-features=AutomationControlled"
+        ],
+        "user_agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36"
+    },
+    "paths": {
+        "session_dir": "discord_session",
+        "meta_file": "capture_meta.json",
+        "error_log_dir": "errorlog",
+        "scripts_file": "scripts.js"
+    },
+    "selectors": {
+        "chat_list": "ol[data-list-id=\"chat-messages\"]",
+        "message_item": "li[id^=\"chat-messages-\"]",
+        "message_content_id_prefix": "message-content-",
+        "scroller_attr": "data-capture-scroller"
+    },
+    "timeouts": {
+        "page_load": 5,
+        "stabilize": 10,
+        "screenshot": 60000,
+        "element_wait": 10000,
+        "scroll_wait": 2,
+        "render_wait": 5
+    },
+    "scroll": {
+        "overlap": 150,
+        "max_stuck_attempts": 3,
+        "smart_scroll_buffer": 10,
+        "history_poll_interval": 0.5,
+        "max_no_change": 5
+    },
+    "capture": {
+        "max_pages": 500,
+        "mhtml_interval": 3
+    }
+}
