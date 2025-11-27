@@ -42,8 +42,13 @@ class DiscordCapturer:
     def _load_config(self, path):
         if not os.path.exists(path):
             raise FileNotFoundError(f"Config file not found: {path}")
-        with open(path, "r", encoding="utf-8") as f:
-            return json.load(f)
+        try:
+            with open(path, "r", encoding="utf-8") as f:
+                return json.load(f)
+        except json.JSONDecodeError as e:
+            raise ValueError(f"Invalid JSON in config file: {e}")
+        except Exception as e:
+            raise RuntimeError(f"Failed to load config: {e}")
 
     def _load_metadata(self):
         meta_file = self.config["paths"]["meta_file"]
@@ -51,7 +56,11 @@ class DiscordCapturer:
             try:
                 with open(meta_file, "r", encoding="utf-8") as f:
                     return json.load(f)
-            except:
+            except json.JSONDecodeError:
+                self.logger.warning(f"Metadata file ({meta_file}) is corrupted. Starting with empty metadata.")
+                return {}
+            except Exception as e:
+                self.logger.error(f"Failed to load metadata: {e}")
                 return {}
         return {}
 
@@ -98,8 +107,8 @@ class DiscordCapturer:
                 with open(filepath.replace(".mhtml", ".html"), "w", encoding="utf-8") as f:
                     f.write(self.page.content())
                 self.logger.info(f"Fallback: Saved as standard HTML.")
-            except:
-                pass
+            except Exception as e:
+                self.logger.error(f"Fallback HTML save failed: {e}")
 
     def save_page_html(self, filepath):
         """Save page source as HTML"""
@@ -134,9 +143,15 @@ class DiscordCapturer:
     def _load_scripts(self):
         script_path = self.config["paths"]["scripts_file"]
         if os.path.exists(script_path):
-            with open(script_path, "r", encoding="utf-8") as f:
-                return f.read()
-        return ""
+            try:
+                with open(script_path, "r", encoding="utf-8") as f:
+                    return f.read()
+            except Exception as e:
+                self.logger.error(f"Failed to read scripts file ({script_path}): {e}")
+                return ""
+        else:
+            self.logger.warning(f"Scripts file not found: {script_path}")
+            return ""
 
     def inject_scripts(self):
         js_content = self._load_scripts()
@@ -189,93 +204,58 @@ class DiscordCapturer:
             self.logger.error(f"Failed to find scroller: {e}")
             return None
 
-    def load_history(self, scroller, last_captured_id):
-        self.logger.info("Phase 1: Loading past messages (Smart Mode)...")
+    def capture_loop_bottom_up(self, scroller, output_base, last_captured_id):
+        self.logger.info("Phase 2: Starting Bottom-Up Capture (Newest -> Oldest)...")
         
-        no_change_count = 0
-        max_no_change = self.config["scroll"]["max_no_change"]
-        reached_last_capture = False
-        
-        while True:
-            prev_height = scroller.evaluate("node => node.scrollHeight")
-            prev_top_msg_id = self.get_top_message_id()
-            
-            # Check for duplicates
-            if last_captured_id and self.is_message_visible(last_captured_id):
-                self.logger.info(f"Found previous capture point ({last_captured_id})! Stopping load.")
-                reached_last_capture = True
-                break
-
-            # Trigger loading
-            scroller.evaluate("node => node.scrollTop = 0")
-            
-            # Detect changes
-            loaded = False
-            for _ in range(10):
-                time.sleep(self.config["scroll"]["history_poll_interval"])
-                curr_height = scroller.evaluate("node => node.scrollHeight")
-                curr_top_msg_id = self.get_top_message_id()
-                
-                if curr_height > prev_height or curr_top_msg_id != prev_top_msg_id:
-                    self.logger.info(f"Load success! (Height: {prev_height} -> {curr_height})")
-                    loaded = True
-                    no_change_count = 0
-                    break
-            
-            if loaded: continue
-            
-            # Handle stagnation
-            no_change_count += 1
-            self.logger.info(f"Loading stalled... ({no_change_count}/{max_no_change})")
-            
-            self.trigger_loading_action(scroller)
-            
-            if no_change_count >= 3:
-                time.sleep(10)
-            else:
-                time.sleep(2)
-            
-            if no_change_count >= max_no_change:
-                self.logger.info("Cannot load more history (Reached top).")
-                break
-        
-        # Adjust position
-        if reached_last_capture and last_captured_id:
-            self.logger.info("Scrolling to previous capture point...")
-            self.scroll_to_message(last_captured_id)
-        else:
-            scroller.evaluate("node => node.scrollTop = 0")
-        
-        time.sleep(self.config["timeouts"]["scroll_wait"])
-
-    def capture_loop(self, scroller, output_base, start_index, last_captured_id):
-        self.logger.info("Phase 2: Starting capture and data extraction...")
-        
-        page_index = start_index
-        last_scroll_top = -1
+        page_index = 1
         stuck_attempts = 0
         new_last_id = last_captured_id
         
         filename_base, ext = os.path.splitext(output_base)
+        output_dir = os.path.dirname(output_base)
         viewport_height = self.page.viewport_size['height']
         
+        # Start from the bottom
+        self.logger.info("Scrolling to bottom to start...")
+        scroller.evaluate("node => node.scrollTop = node.scrollHeight")
+        time.sleep(2)
+
         while True:
             # Check status
             current_scroll_top = int(scroller.evaluate("node => node.scrollTop"))
             scroll_height = int(scroller.evaluate("node => node.scrollHeight"))
-            client_height = int(scroller.evaluate("node => node.clientHeight"))
-            max_scroll_top = scroll_height - client_height
             
-            current_filename = f"{filename_base}_{page_index:03d}{ext}"
-            self.logger.info(f"Capturing: {current_filename} (Pos: {current_scroll_top}/{max_scroll_top})")
+            # Generate Filename based on Top Message ID
+            top_msg_id = self.get_top_message_id()
+            safe_id = "".join(filter(str.isdigit, top_msg_id)) if top_msg_id else ""
             
-            # Extract text
-            self.extract_messages(new_last_id)
-            # Update latest ID
+            if safe_id:
+                # 디렉토리 경로 포함
+                current_filename = os.path.join(output_dir, f"{safe_id}{ext}")
+                # Duplicate prevention
+                if os.path.exists(current_filename):
+                    current_filename = os.path.join(output_dir, f"{safe_id}_{page_index:03d}{ext}")
+            else:
+                current_filename = f"{filename_base}_{page_index:03d}{ext}"
+
+            self.logger.info(f"Capturing: {current_filename} (Top: {current_scroll_top}, ID: {safe_id})")
+            
+            # Extract text and save immediately
+            new_msgs = self.extract_messages(new_last_id)
+            if new_msgs:
+                self.save_text_file(filename_base + ".md", new_msgs)
+
+            # Update latest ID (Since we are going backwards, we just collect everything. 
+            # The 'last_message_id' in metadata usually tracks the *newest* message we have seen.
+            # So we should update it if we find a newer message than what we have.)
             if self.messages_data:
-                sorted_ids = sorted(self.messages_data.keys(), key=lambda x: int(x.split('-')[-1]) if '-' in x else 0)
+                sorted_ids = sorted(self.messages_data.keys(), key=self._get_sort_key)
                 if sorted_ids:
-                    new_last_id = sorted_ids[-1]
+                    # If we are capturing for the first time or updating, the newest message is likely at the bottom of the first captured page.
+                    # We should track the absolute newest ID encountered in this session.
+                    current_max_id = sorted_ids[-1]
+                    if not new_last_id or (self._get_sort_key(current_max_id) > self._get_sort_key(new_last_id)):
+                        new_last_id = current_max_id
 
             # Screenshot
             try:
@@ -290,32 +270,45 @@ class DiscordCapturer:
                 self.handle_error(f"Screenshot Failed: {e}")
 
             # Save HTML
-            self.save_page_html(f"{filename_base}_{page_index:03d}.html")
+            self.save_page_html(f"{os.path.splitext(current_filename)[0]}.html")
 
-            # Termination condition
-            if current_scroll_top >= (max_scroll_top - 5):
-                self.logger.info("Reached end of scroll.")
+            # Check if we reached the previous capture point
+            if last_captured_id and self.is_message_visible(last_captured_id):
+                self.logger.info(f"Reached previous capture point ({last_captured_id}). Stopping.")
                 break
-            
-            # Stagnation check
-            if current_scroll_top == last_scroll_top and page_index > 1:
-                stuck_attempts += 1
-                if stuck_attempts >= self.config["scroll"]["max_stuck_attempts"]:
-                    self.logger.info("Stopping due to scroll stuck.")
-                    break
-                time.sleep(5)
+
+            # Check if we are at the top
+            if current_scroll_top <= 0:
+                # Try to load more history
+                self.logger.info("Reached top. Checking for more history...")
+                prev_height = scroller.evaluate("node => node.scrollHeight")
+                
+                # Trigger loading
+                self.trigger_loading_action(scroller)
+                time.sleep(2)
+                
+                curr_height = scroller.evaluate("node => node.scrollHeight")
+                if curr_height <= prev_height:
+                    stuck_attempts += 1
+                    self.logger.info(f"No new history loaded. ({stuck_attempts}/3)")
+                    if stuck_attempts >= 3:
+                        self.logger.info("No more history to load. Stopping.")
+                        break
+                else:
+                    self.logger.info("History loaded! Continuing...")
+                    stuck_attempts = 0
+                    # After loading, scrollTop might change. The browser usually keeps the scroll position relative to the content.
+                    # We need to recalculate our position or just continue loop which will calculate next scroll.
+                    continue
+
+            # Move Up (Smart Scroll Reverse)
+            prev_top = self.calculate_previous_scroll_top()
+            if prev_top is not None:
+                scroller.evaluate(f"node => node.scrollTop = {prev_top}")
             else:
-                stuck_attempts = 0
-            
-            last_scroll_top = current_scroll_top
-            
-            # Move to next page (Smart Scroll)
-            next_top = self.calculate_next_scroll_top()
-            if next_top and next_top > (current_scroll_top + 10):
-                scroller.evaluate(f"node => node.scrollTop = {next_top}")
-            else:
+                # Fallback: Scroll up by viewport - overlap
                 scroll_amount = viewport_height - self.config["scroll"]["overlap"]
-                scroller.evaluate(f"node => node.scrollBy(0, {scroll_amount})")
+                scroller.evaluate(f"node => node.scrollBy(0, -{scroll_amount})")
             
             time.sleep(self.config["timeouts"]["scroll_wait"])
             try:
@@ -328,14 +321,28 @@ class DiscordCapturer:
                 self.logger.warning("Max page limit exceeded.")
                 break
                 
-        return new_last_id, page_index
+        return new_last_id
 
     # --- Helper Methods ---
+    def _get_sort_key(self, msg_id):
+        """Extract digits from ID and return as integer for sorting"""
+        try:
+            nums = "".join(filter(str.isdigit, msg_id))
+            return int(nums) if nums else 0
+        except:
+            return 0
+
     def get_top_message_id(self):
-        return self.page.evaluate(f"window.DiscordCapture.getTopMessageId('{self.config['selectors']['message_item']}')")
+        scroller_sel = f'[{self.config["selectors"]["scroller_attr"]}="true"]'
+        msg_sel = self.config["selectors"]["message_item"]
+        return self.page.evaluate(f"window.DiscordCapture.getTopMessageId('{scroller_sel}', '{msg_sel}')")
 
     def is_message_visible(self, msg_id):
-        return self.page.evaluate(f"window.DiscordCapture.isMessageVisible('{msg_id}')")
+        try:
+            return self.page.evaluate(f"window.DiscordCapture.isMessageVisible('{msg_id}')")
+        except Exception as e:
+            self.logger.warning(f"Failed to check message visibility: {e}")
+            return False
 
     def trigger_loading_action(self, scroller):
         try:
@@ -343,53 +350,74 @@ class DiscordCapturer:
             self.page.mouse.wheel(0, -1000)
             time.sleep(0.5)
             scroller.evaluate("node => node.scrollTop = 0")
-        except: pass
+        except Exception as e:
+            self.logger.warning(f"Failed to trigger loading action: {e}")
 
     def scroll_to_message(self, msg_id):
         self.page.evaluate(f"window.DiscordCapture.scrollToMessage('{msg_id}')")
 
     def calculate_next_scroll_top(self):
-        scroller_sel = f'[{self.config["selectors"]["scroller_attr"]}="true"]'
-        msg_sel = self.config["selectors"]["message_item"]
-        return self.page.evaluate(f"window.DiscordCapture.calculateNextScrollTop('{scroller_sel}', '{msg_sel}')")
+        try:
+            scroller_sel = f'[{self.config["selectors"]["scroller_attr"]}="true"]'
+            msg_sel = self.config["selectors"]["message_item"]
+            return self.page.evaluate(f"window.DiscordCapture.calculateNextScrollTop('{scroller_sel}', '{msg_sel}')")
+        except Exception as e:
+            self.logger.warning(f"Smart scroll calculation failed (reverting to fixed scroll): {e}")
+            return None
+
+    def calculate_previous_scroll_top(self):
+        try:
+            scroller_sel = f'[{self.config["selectors"]["scroller_attr"]}="true"]'
+            msg_sel = self.config["selectors"]["message_item"]
+            overlap = self.config["scroll"]["overlap"]
+            return self.page.evaluate(f"window.DiscordCapture.calculatePreviousScrollTop('{scroller_sel}', '{msg_sel}', {overlap})")
+        except Exception as e:
+            self.logger.warning(f"Smart scroll (reverse) calculation failed: {e}")
+            return None
 
     def extract_messages(self, last_id):
+        new_items = []
         try:
             msg_sel = self.config["selectors"]["message_item"]
             content_prefix = self.config["selectors"]["message_content_id_prefix"]
             
-            new_msgs = self.page.evaluate(f"window.DiscordCapture.extractMessages('{msg_sel}', '{content_prefix}')")
+            extracted = self.page.evaluate(f"window.DiscordCapture.extractMessages('{msg_sel}', '{content_prefix}')")
             
-            for m in new_msgs:
+            for m in extracted:
                 if m['id'] not in self.messages_data:
                     self.messages_data[m['id']] = m
+                    new_items.append(m)
         except Exception as e:
             self.logger.warning(f"Text extraction failed: {e}")
+        
+        return new_items
 
-    def save_text_file(self, filename):
+    def save_text_file(self, filename, messages):
         try:
+            # Sort messages by ID to ensure order within the batch
+            sorted_msgs = sorted(messages, key=lambda m: self._get_sort_key(m['id']))
+            
             with open(filename, "a", encoding="utf-8") as f:
-                f.write(f"\n\n---\n## [Capture Session: {datetime.now().strftime('%Y-%m-%d %H:%M:%S')}]\n")
-                
-                sorted_ids = sorted(self.messages_data.keys(), key=lambda x: int(x.split('-')[-1]) if '-' in x else 0)
-                last_author = None
-                
-                for mid in sorted_ids:
-                    msg = self.messages_data[mid]
+                # Add header only if file is empty
+                if os.path.getsize(filename) == 0:
+                    f.write(f"## [Capture Session: {datetime.now().strftime('%Y-%m-%d %H:%M:%S')}]\n")
+
+                for msg in sorted_msgs:
                     author = msg.get('author', '')
                     if author:
                         f.write(f"\n### **{author}** <span style='color:grey; font-size:0.8em'>{msg.get('timestamp','')}</span>\n")
-                        last_author = author
                     if msg.get('content'):
                         f.write(f"{msg.get('content')}\n")
-            self.logger.info(f"Text saved: {filename}")
+            
+            self.logger.info(f"Text saved: {len(messages)} new messages.")
         except Exception as e:
             self.logger.error(f"Failed to save text: {e}")
 
     def get_channel_name(self):
         try:
             return self.page.evaluate("window.DiscordCapture.getChannelName()")
-        except:
+        except Exception as e:
+            self.logger.warning(f"Failed to get channel name: {e}")
             return "Unknown Channel"
 
     def run(self, url, output_file, output_dir):
@@ -414,16 +442,11 @@ class DiscordCapturer:
             channel_id = url.split('/')[-1]
             last_info = self.metadata.get(channel_id, {})
             last_captured_id = last_info.get("last_message_id")
-            last_file_index = last_info.get("last_file_index", 0)
 
-            # Phase 1: Loading
-            self.load_history(scroller, last_captured_id)
+            # Phase 2: Capture (Bottom-Up) - No Phase 1 needed
+            new_last_id = self.capture_loop_bottom_up(scroller, output_path, last_captured_id)
 
-            # Phase 2: Capture
-            new_last_id, final_index = self.capture_loop(scroller, output_path, last_file_index + 1, last_captured_id)
-
-            # Save results
-            self.save_text_file(filename_base + ".md")
+            # Save results (Final MHTML only, text is saved incrementally)
             self.save_page_mhtml(filename_base + "_final.mhtml")
 
             # Update metadata
@@ -431,7 +454,6 @@ class DiscordCapturer:
                 self.metadata[channel_id] = {
                     "channel_name": self.get_channel_name(),
                     "last_message_id": new_last_id,
-                    "last_file_index": final_index - 1,
                     "last_updated": datetime.now().strftime('%Y-%m-%d %H:%M:%S')
                 }
                 self._save_metadata(self.metadata)

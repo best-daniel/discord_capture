@@ -13,9 +13,24 @@ window.DiscordCapture = {
         return false;
     },
 
-    getTopMessageId: function (selector) {
-        const el = document.querySelector(selector);
-        return el ? el.id : null;
+    getTopMessageId: function (scrollerSelector, messageSelector) {
+        const scroller = document.querySelector(scrollerSelector);
+        if (!scroller) return null;
+
+        const messages = document.querySelectorAll(messageSelector);
+        const scrollerRect = scroller.getBoundingClientRect();
+        // 약간의 오차(5px)를 두어 상단에 걸친 메시지를 감지
+        const topThreshold = scrollerRect.top + 5;
+
+        for (let i = 0; i < messages.length; i++) {
+            const rect = messages[i].getBoundingClientRect();
+            // 메시지의 하단이 스크롤러 상단보다 아래에 있다면, 
+            // 이 메시지가 현재 화면의 맨 위에 보이거나 걸쳐있는 첫 번째 메시지입니다.
+            if (rect.bottom > topThreshold) {
+                return messages[i].id;
+            }
+        }
+        return null;
     },
 
     isMessageVisible: function (id) {
@@ -46,6 +61,35 @@ window.DiscordCapture = {
         return null;
     },
 
+    calculatePreviousScrollTop: function (scrollerSelector, messageSelector, overlap) {
+        const scroller = document.querySelector(scrollerSelector);
+        if (!scroller) return null;
+
+        const messages = document.querySelectorAll(messageSelector);
+        const scrollerRect = scroller.getBoundingClientRect();
+        const topThreshold = scrollerRect.top + 5;
+
+        // 현재 뷰포트의 최상단에 걸쳐있는 메시지 찾기
+        let topMsg = null;
+        for (let i = 0; i < messages.length; i++) {
+            const rect = messages[i].getBoundingClientRect();
+            if (rect.bottom > topThreshold) {
+                topMsg = messages[i];
+                break;
+            }
+        }
+
+        if (topMsg) {
+            // 그 메시지가 뷰포트의 하단(overlap 제외)에 오도록 스크롤 위치 계산
+            // 목표: topMsg.bottom이 화면 하단 - overlap 위치에 오게 함
+            // Scroller.scrollTop = topMsg.offsetTop - (Scroller.clientHeight - overlap)
+            const targetTop = topMsg.offsetTop - (scroller.clientHeight - overlap);
+            return Math.max(0, targetTop);
+        }
+
+        return null;
+    },
+
     extractMessages: function (messageSelector, contentSelectorPrefix) {
         const results = [];
         document.querySelectorAll(messageSelector).forEach(el => {
@@ -60,11 +104,6 @@ window.DiscordCapture = {
                 const t = header.querySelector('time');
                 if (t) timestamp = t.getAttribute('datetime') || t.innerText;
             }
-
-            // contentSelectorPrefix (e.g., "message-content-")
-            // id^=... selector is used inside python usually, but here we can use querySelector
-            // Assuming contentSelectorPrefix is passed as "li[id^='message-content-']" or similar logic
-            // But the original logic was el.querySelector('[id^="message-content-"]')
 
             const contentEl = el.querySelector(`[id^="${contentSelectorPrefix}"]`);
             let content = contentEl ? contentEl.innerText : "";
